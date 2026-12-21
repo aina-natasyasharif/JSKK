@@ -15,17 +15,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $identity = trim($_POST['identity'] ?? '');
     $password = $_POST['password'] ?? '';
 
-    // Find account automatically
+    // Find user automatically based on email or username
+
     $stmt = $pdo->prepare(
         "SELECT * FROM users
-         WHERE active = 1
+         WHERE account_status = 'Active'
          AND (
-             (email = ? AND role = 'Admin')
-             OR
-             (username = ? AND role IN (
-                 'Youth and Sports Assistant',
-                 'Administrative Assistant'
-             ))
+            (email = ? AND role = 'Admin')
+            OR
+            (username = ? AND role IN (
+                'Youth and Sports Assistant',
+                'Administrative Assistant'
+            ))
          )"
     );
 
@@ -34,9 +35,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $user = $stmt->fetch();
 
     // Verify password
+
     if ($user && password_verify(
         $password,
-        $user['password']
+        $user['password'] ?? ''
     )) {
 
         session_regenerate_id(true);
@@ -44,19 +46,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         unset(
             $_SESSION['user_id'],
             $_SESSION['pending_user'],
-            $_SESSION['demo_otp']
+            $_SESSION['pending_otp_id'],
+            $_SESSION['demo_otp'],
+            $_SESSION['otp_verified']
         );
 
-        // Automatically detect Admin role
+        // ADMIN LOGIN
+
         if ($user['role'] === 'Admin') {
 
             if (!$config['development_mode']) {
 
-                $error = 'Email service is not configured.';
+                $error = 'Email OTP service is not configured.';
 
             } else {
 
                 // Generate six-digit OTP
+
                 $otp = (string) random_int(100000, 999999);
 
                 $otpHash = password_hash(
@@ -64,57 +70,101 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     PASSWORD_DEFAULT
                 );
 
-                // Save OTP into database
-                $stmt = $pdo->prepare(
-                    "INSERT INTO email_otps
-                    (user_id, otp_hash, expires_at, attempts)
-                    VALUES (
-                        ?, ?,
-                        DATE_ADD(NOW(), INTERVAL 5 MINUTE),
-                        0
-                    )
-                    ON DUPLICATE KEY UPDATE
-                    otp_hash = VALUES(otp_hash),
-                    expires_at = VALUES(expires_at),
-                    attempts = 0"
-                );
+                try {
 
-                $stmt->execute([
-                    $user['id'],
-                    $otpHash
-                ]);
+                    $pdo->beginTransaction();
 
-                // Admin has not completed login yet
-                $_SESSION['pending_user'] = $user['id'];
+                    // Invalidate previous OTP
 
-                // OTP for local testing only
-                $_SESSION['demo_otp'] = $otp;
+                    $stmt = $pdo->prepare(
+                        "UPDATE email_otps
+                         SET is_used = 1
+                         WHERE user_id = ?
+                         AND is_used = 0"
+                    );
 
-                header('Location: verify_otp.php');
-                exit;
+                    $stmt->execute([
+                        $user['user_id']
+                    ]);
+
+                    // Insert new OTP
+
+                    $stmt = $pdo->prepare(
+                        "INSERT INTO email_otps
+                        (
+                            user_id,
+                            otp_hash,
+                            expired_at,
+                            is_used,
+                            attempts
+                        )
+                        VALUES (
+                            ?, ?,
+                            DATE_ADD(NOW(), INTERVAL 5 MINUTE),
+                            0,
+                            0
+                        )"
+                    );
+
+                    $stmt->execute([
+                        $user['user_id'],
+                        $otpHash
+                    ]);
+
+                    $otpId = $pdo->lastInsertId();
+
+                    $pdo->commit();
+
+                    // Admin must verify OTP first
+
+                    $_SESSION['pending_user'] =
+                        $user['user_id'];
+
+                    $_SESSION['pending_otp_id'] =
+                        $otpId;
+
+                    // OTP for local testing only
+
+                    $_SESSION['demo_otp'] = $otp;
+
+                    header('Location: verify_otp.php');
+                    exit;
+
+                } catch (Throwable $ex) {
+
+                    if ($pdo->inTransaction()) {
+                        $pdo->rollBack();
+                    }
+
+                    $error = 'Unable to generate OTP.';
+
+                }
             }
 
         }
 
-        // Automatically detect staff role
+        // STAFF LOGIN
+
         elseif (
             $user['role'] === 'Youth and Sports Assistant'
             ||
             $user['role'] === 'Administrative Assistant'
         ) {
 
-            $_SESSION['user_id'] = $user['id'];
+            $_SESSION['user_id'] = $user['user_id'];
 
             redirectDashboard();
 
         } else {
 
             $error = 'Invalid user role.';
+
         }
 
     } else {
 
         $error = 'Invalid email, username or password.';
+
     }
 }
 ?>
@@ -236,6 +286,7 @@ function showPassword() {
     } else {
 
         password.type = "password";
+
     }
 }
 
